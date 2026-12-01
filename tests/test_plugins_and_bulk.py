@@ -387,6 +387,7 @@ def test_bulk_sources_cache_replay_and_probe_completeness(tmp_path):
 
     f_abs1 = fara.search("MissingEntityXYZ", store=s_f, limiter=Limiter(s_f), cache_dir=fara_dir, use_cache=True)
     assert isinstance(f_abs1, VerifiedAbsence) and f_abs1.probes[0].endpoint == fara.FARA_PRINCIPALS_URL
+    assert any("Local bulk index freshness:" in c for c in f_abs1.caveats)
     f_abs2 = fara.search("MissingEntityXYZ", store=s_f, limiter=Limiter(s_f), cache_dir=fara_dir, use_cache=True)
     assert isinstance(f_abs2, VerifiedAbsence) and f_abs2.coverage.cache_hits == 1
 
@@ -400,8 +401,15 @@ def test_bulk_sources_cache_replay_and_probe_completeness(tmp_path):
     s_i = Store(tmp_path / "i.db")
     i1 = icij.search("ORION", store=s_i, limiter=Limiter(s_i), cache_dir=ic_dir, use_cache=True)
     assert isinstance(i1, Hit) and i1.probes[0].endpoint == icij.ICIJ_BULK_URL and i1.probes[0].result_count == 1
+    assert i1.probes[0].exact_match_supported is False
     i2 = icij.search("ORION", store=s_i, limiter=Limiter(s_i), cache_dir=ic_dir, use_cache=True)
     assert isinstance(i2, Hit) and i2.coverage.cache_hits == 1
+
+    i_abs = icij.search("MissingOffshoreXYZ", store=s_i, limiter=Limiter(s_i), cache_dir=ic_dir, use_cache=True)
+    assert isinstance(i_abs, VerifiedAbsence)
+    assert i_abs.probes[0].exact_match_supported is False
+    assert any("leaked document tranches" in c for c in i_abs.caveats)
+    assert any("Local bulk index freshness:" in c for c in i_abs.caveats)
 
     # Brokers
     br_dir = tmp_path / "brok_c"
@@ -412,6 +420,47 @@ def test_bulk_sources_cache_replay_and_probe_completeness(tmp_path):
     assert isinstance(b1, Hit) and b1.probes[0].endpoint == brokers.STATE_FEEDS["CA"] and b1.probes[0].at > 0
     b2 = brokers.search("Beta Data", state="CA", store=s_b, limiter=Limiter(s_b), cache_dir=br_dir, use_cache=True)
     assert isinstance(b2, Hit) and b2.coverage.cache_hits == 1
+
+    b_abs = brokers.search("MissingBrokerXYZ", state="CA", store=s_b, limiter=Limiter(s_b), cache_dir=br_dir, use_cache=True)
+    assert isinstance(b_abs, VerifiedAbsence)
+    assert any("Local bulk index freshness:" in c for c in b_abs.caveats)
+
+
+def test_fec_freshness_and_lookup_committee_cache(tmp_path):
+    """FEC emits freshness caveats on absences and lookup_committee honors use_cache=True."""
+    from evidence_search.sources import fec
+
+    fedir = tmp_path / "fec_bulk"
+    conn = fec.conn_for(fedir)
+    fec._index_rows(conn, "pas2", 2008, [])
+    fec._mark_indexed(conn, "pas2", 2008, 0)
+    fec._index_rows(conn, "oth", 2008, [])
+    fec._mark_indexed(conn, "oth", 2008, 0)
+    fec._index_rows(conn, "cm", 2008, [{
+        "CMTE_ID": "C00888888",
+        "CMTE_NM": "CACHE TEST COMMITTEE",
+        "CMTE_ST": "VA",
+        "CMTE_TP": "Q",
+        "CMTE_PTY_AFFILIATION": "UNK",
+        "CAND_ID": "",
+    }])
+    fec._mark_indexed(conn, "cm", 2008, 1)
+    conn.close()
+
+    s = Store(tmp_path / "fec_s.db")
+    L = Limiter(s)
+    b_abs = fec.between("C00888888", "C00777777", 2008, 2008, store=s, limiter=L, cache_dir=fedir, use_cache=False)
+    assert isinstance(b_abs, VerifiedAbsence)
+    assert any("Local bulk index freshness:" in c for c in b_abs.caveats)
+
+    c1 = fec.lookup_committee("CACHE TEST", 2008, 2008, store=s, limiter=L, cache_dir=fedir, use_cache=True)
+    assert isinstance(c1, Hit) and len(c1.results) == 1
+    c2 = fec.lookup_committee("CACHE TEST", 2008, 2008, store=s, limiter=L, cache_dir=fedir, use_cache=True)
+    assert isinstance(c2, Hit) and c2.coverage.cache_hits == 1
+
+    c_abs = fec.lookup_committee("NONEXISTENT PAC XYZ", 2008, 2008, store=s, limiter=L, cache_dir=fedir, use_cache=True)
+    assert isinstance(c_abs, VerifiedAbsence)
+    assert any("Local bulk index freshness:" in c for c in c_abs.caveats)
 
 
 def test_spec_bounds_and_legacy_searxng_spec_alias():

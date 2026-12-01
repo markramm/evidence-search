@@ -38,6 +38,18 @@ def _isolated_state(tmp_path, monkeypatch, request):
     monkeypatch.setenv("EVIDENCE_SEARCH_LIMITS_FILE", str(tmp_path / "no-limits.conf"))
     monkeypatch.delenv("EVIDENCE_SEARCH_LIMITS", raising=False)
 
+    # Clear host credentials, API tokens, and path overrides so workstation
+    # env vars or ~/.config/* files never leak into unit tests.
+    for var in (
+        "BRAVE_API_KEY", "SERPER_API_KEY", "TAVILY_API_KEY", "SEARXNG_URL",
+        "COURTLISTENER_TOKEN", "COURTLISTENER_TOKEN_FILE", "SOCRATA_APP_TOKEN",
+        "EVIDENCE_BROWSER_CDP", "EVIDENCE_ALLOWED_HOSTS", "EVIDENCE_BULK_DIR",
+        "EVIDENCE_FEC_CACHE", "EVIDENCE_SANCTIONS_CACHE", "EVIDENCE_FARA_DIR",
+        "EVIDENCE_ICIJ_DIR", "EVIDENCE_PLUGINS_DIR",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+
     monkeypatch.setattr(store_mod, "DEFAULT_DB", tmp_path / "store.db")
     monkeypatch.setattr(archive_mod, "DEFAULT_ARCHIVE", tmp_path / "archive")
 

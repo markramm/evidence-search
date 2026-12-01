@@ -190,3 +190,198 @@ def savings(raw: str, extracted: str) -> dict:
             "saved_est": r - e,
             "reduction_pct": pct,
             "expanded": e > r}
+
+
+def extract_target(
+    target: str,
+    *,
+    store,
+    limiter,
+    grep_patterns: list[str] | None = None,
+    want_ids: bool = False,
+    want_tables: bool = False,
+    want_text: bool = False,
+    max_chars: int = 0,
+    use_browser: bool = False,
+    allow_ocr: bool = True,
+    ocr_pages: int = 50,
+    fetch_wait_s: float = 10.0,
+    min_visible_chars: int = 200,
+    http_fetch=None,
+    read_pdf_fn=None,
+) -> dict:
+    """Fetch a URL or read a local file and extract fields/grep/tables/text.
+
+    Shared by both `evidence-search extract` (CLI) and `evidence_extract` (MCP)
+    so rate-limit accounting, CDP ungated-JS rendering fallback, PDF/OCR reads,
+    and visibility checks behave identically.
+    """
+    import json
+    import math
+    import os
+    from pathlib import Path
+    import tempfile
+
+    from . import browser as _browser
+    from . import http as _http
+    from .limits import bucket_for_url
+    from .results import AccessBlocker, Blocker, Coverage, RateLimited
+
+    fetch_fn = http_fetch or _http.fetch
+    if read_pdf_fn is None:
+        from ..cli import _read_pdf as read_pdf_fn
+
+    def _reserve(url: str, *, via_browser: bool = False):
+        bucket = bucket_for_url(url)
+        ok, retry, why = limiter.reserve(
+            bucket, wait_s=fetch_wait_s, honor_backoff=not via_browser
+        )
+        if ok:
+            return bucket, None
+        return bucket, RateLimited(
+            query=url,
+            coverage=Coverage(queried=[bucket], rate_limited=[bucket]),
+            source=bucket,
+            retry_after_s=math.ceil(retry) if retry else None,
+            detail=f"{why}. Nothing was fetched; `evidence-search limits` shows the state.",
+        )
+
+    pdf_provenance = None
+    render_backend = None
+    is_url = target.startswith(("http://", "https://"))
+    raw = ""
+
+    if is_url:
+        cdp_active = bool((os.environ.get(_browser.CDP_ENV) or "").strip())
+        if use_browser:
+            if _browser.host_allowed(target)[0] or cdp_active:
+                _, refused = _reserve(target, via_browser=True)
+                if refused is not None:
+                    return {"outcome": refused}
+            render_backend = _browser.current_backend(headless=True)
+            raw, out = _browser.fetch(
+                target,
+                source="extract",
+                query=target,
+                store=store,
+                allow_ungated_js=cdp_active,
+            )
+        else:
+            bucket, refused = _reserve(target)
+            if refused is not None:
+                return {"outcome": refused}
+            raw, out = fetch_fn(target, source=bucket, query=target)
+            limiter.note_outcome(bucket, out, count_failure=False)
+
+            needs_cdp = False
+            if cdp_active:
+                if out is not None and isinstance(out, AccessBlocker) and out.mechanism is Blocker.JS_ONLY:
+                    needs_cdp = True
+                elif out is None and raw and not raw.lstrip()[:5].startswith("%PDF"):
+                    if len(page_text(raw)) < min_visible_chars:
+                        needs_cdp = True
+                    elif grep_patterns and "<script" in raw.lower():
+                        pre = [m for m in grep(raw, list(grep_patterns), is_html=True)
+                               if m["pattern"] != "__truncated__"]
+                        if not pre:
+                            needs_cdp = True
+            if needs_cdp:
+                _, refused = _reserve(target, via_browser=True)
+                if refused is None:
+                    b_raw, b_out = _browser.fetch(
+                        target,
+                        source="extract",
+                        query=target,
+                        store=store,
+                        allow_ungated_js=True,
+                    )
+                    if b_raw and not b_out:
+                        raw, out = b_raw, None
+                        render_backend = _browser.current_backend(headless=True)
+        if out is not None:
+            return {"outcome": out}
+
+        raw = raw or ""
+        if raw.lstrip()[:5].startswith("%PDF"):
+            bucket, refused = _reserve(target)
+            if refused is not None:
+                return {"outcome": refused}
+            bin_bytes, berr = fetch_fn(target, source=bucket, query=target, binary=True)
+            limiter.note_outcome(bucket, berr, count_failure=False)
+            if berr is not None:
+                return {"outcome": berr}
+            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+                tf.write(bin_bytes)
+                tmp_pdf = Path(tf.name)
+            try:
+                raw, pdf_provenance, pdf_blk = read_pdf_fn(
+                    tmp_pdf, target, allow_ocr, ocr_pages, "remote PDF"
+                )
+            finally:
+                tmp_pdf.unlink(missing_ok=True)
+            if pdf_blk is not None:
+                return {"outcome": pdf_blk}
+    else:
+        p = Path(target).expanduser()
+        if not p.exists():
+            return {"file_not_found": target}
+        head = b""
+        try:
+            with open(p, "rb") as fh:
+                head = fh.read(5)
+        except OSError:
+            pass
+        if head.startswith(b"%PDF"):
+            raw, pdf_provenance, pdf_blk = read_pdf_fn(p, target, allow_ocr, ocr_pages)
+            if pdf_blk is not None:
+                return {"outcome": pdf_blk}
+        else:
+            raw = p.read_text(errors="replace")
+
+    is_html = (is_url or target.endswith((".html", ".htm"))) and not pdf_provenance
+    payload: dict = {}
+    visible = len(page_text(raw)) if is_html else len(raw.strip())
+
+    if grep_patterns:
+        payload["matches"] = grep(raw, list(grep_patterns), is_html=is_html)
+        found = [m for m in payload["matches"] if m["pattern"] != "__truncated__"]
+        if not found and is_html and visible < min_visible_chars:
+            return {
+                "outcome": AccessBlocker(
+                    query=target,
+                    coverage=Coverage(queried=["extract"], errored={"extract": "no-visible-text"}),
+                    mechanism=Blocker.SERVER_ERROR,
+                    url=target,
+                    detail=(
+                        f"Only {visible} characters of visible text were served "
+                        f"({len(raw):,} characters fetched). That is too little to "
+                        "be the document: a stub, a script-rendered page or an "
+                        "unrecognised wall. NO MATCHES here is NOT an absence. "
+                        "Run with --text to see what was served."
+                        + ("" if (not is_url or use_browser) else " Then retry with --browser.")
+                    ),
+                )
+            }
+    if want_ids:
+        payload["identifiers"] = identifiers(raw, is_html=is_html)
+    if want_tables:
+        payload["tables"] = tables(raw) if is_html else []
+    if want_text or not payload:
+        payload["text"] = page_text(raw, max_chars) if is_html else raw[:max_chars or None]
+
+    if pdf_provenance:
+        payload["provenance"] = pdf_provenance
+    if render_backend:
+        payload["render_backend"] = render_backend
+
+    stats = savings(raw, json.dumps(payload, default=str))
+    return {
+        "outcome": None,
+        "payload": payload,
+        "raw": raw,
+        "is_html": is_html,
+        "visible": visible,
+        "pdf_provenance": pdf_provenance,
+        "render_backend": render_backend,
+        "stats": stats,
+    }

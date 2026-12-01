@@ -385,7 +385,8 @@ def docket(spec: str, *, since: str | None = None, grep_pattern: str | None = No
                            source=SOURCE, retry_after_s=int(retry) if retry else None, detail=why)
 
     t0 = time.time()
-    search_url = f"{API}/search/?q={quote(f'\"{docket_num}\"')}&type=r&court={quote(court_id)}"
+    quoted_docket = f'"{docket_num}"'
+    search_url = f"{API}/search/?q={quote(quoted_docket)}&type=r&court={quote(court_id)}"
     body, blocked = fetch(search_url, source=SOURCE, query=query, headers=_headers())
     limiter.note_outcome(SOURCE, blocked)
     if blocked:

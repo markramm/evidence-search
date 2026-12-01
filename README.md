@@ -117,9 +117,10 @@ evidence-search propublica "Blue Owl"
 evidence-search usaspending "GEO Group" --agency ICE --count
 evidence-search usaspending --idv 70CDCR20D00000011           # delivery/task orders under an IDV
 evidence-search usaspending --transactions CONT_AWD_...       # modification history (P00001..N)
-evidence-search samgov "detention" --agency 070               # SAM.gov contract notices
+evidence-search samgov "detention" --active-only               # SAM.gov contract notices
 evidence-search lda --client "Purdue Pharma" --year 2008      # Senate LD-1/LD-2 lobbying filings
-evidence-search fec --contributor "Purdue" --recipient "Rogers" --cycles 2006,2008
+evidence-search fec --committee "Purdue" --cycles 2006,2008   # bulk-first FEC committee lookup
+evidence-search fec --from-committee C00370643 --to-committee C00367862 --cycles 2006,2008
 evidence-search nonprofit "Donors Trust"                      # IRS Form 990 index + PDFs
 evidence-search sec '"CoreCivic"' --forms 10-K,10-Q,8-K       # SEC EDGAR EFTS full-text
 evidence-search sec --cik CXW --forms 8-K                     # SEC company submission history
@@ -210,8 +211,8 @@ walk the structure to find what the negative is about.
 | `usaspending` | none | 30/min | Federal awards. Returns a REAL total by award type — plus `--agency`, `--idv`, `--transactions`. |
 | `fedreg` | none | 30/min | Federal Register rules/notices/EOs. `count` is a real total. |
 | `crossref` | none | 40/min | Scholarly records. DOI lookup is exact; title search is FUZZY. |
-| `lda` | optional key | 15/min · 120/hr | U.S. Senate Lobbying Disclosure Act (`lda.senate.gov`) LD-1/LD-2 filings (1999–present). |
-| `fec` | `FEC_API_KEY` or `DEMO_KEY` | 30/min · 900/hr | Federal campaign finance. Prefers FEC bulk SQLite index for donor→committee; falls back to `/v1/schedules/schedule_a/`. |
+| `lda` | none | 30/min | U.S. Senate Lobbying Disclosure Act (`lda.gov/api/v1`) LD-1/LD-2 filings (1999–present). |
+| `fec` | none (bulk SQLite) | 20/min | Federal campaign finance. Indexes FEC `pas2`/`oth`/`cm` bulk zips locally in SQLite (no key required). |
 | `samgov` | none | 20/min · 300/hr | SAM.gov Contract Opportunities (solicitations, presolicitations, special notices, sources sought, awards, attachments). |
 | `nonprofit` | none | 20/min · 400/hr | ProPublica Nonprofit Explorer IRS Form 990/990-EZ/990-PF index, financials, and PDF links. Warns on multi-EIN collisions. |
 | `sec` | none (descriptive UA) | 8/s · 120/min | SEC EDGAR EFTS full-text search (2001–present) and `data.sec.gov` company submission history by CIK/ticker/name. |
@@ -479,9 +480,12 @@ want broader commercial recall or already operate a SearXNG instance,
 * `TAVILY_API_KEY` -> Tavily Search API (`--provider tavily`)
 * `SEARXNG_URL` or `--base URL` -> optional SearXNG instance (`--provider searxng`)
 
-Because Mwmbl returns a bare `[]` on zero hits, `web` refuses to certify a
-`VerifiedAbsence` on `[]` unless a positive control probe (`wikipedia`)
-confirms the endpoint is live and answering.
+Because Mwmbl is a small community index that misses most mainstream news, trade
+press, and government pages, `web` never certifies a general-web
+`VerifiedAbsence` on Mwmbl alone — an empty Mwmbl response downgrades to
+`RateLimited` (incomplete coverage) after confirming endpoint health with a
+`wikipedia` probe, whereas configured general-web providers (Brave, Serper,
+Tavily, or SearXNG) can certify bounded absences.
 
 SearXNG's adapter (`engines/searxng.py`) remains supported whenever `--base`,
 `SEARXNG_URL`, or `--provider searxng` is selected, reconstructing coverage from
@@ -665,8 +669,8 @@ rather than behaviour you can currently observe.
 ## Status
 
 Phase 1, and honestly labelled: this is a tool built for one reporter's beat,
-in the open, with its warts logged in `FEEDBACK.md`. **1,059 offline tests passing**
-(1,065 total including local HTTP gate-UI socket tests) on Python 3.10-3.15.
+in the open, with its warts logged in `FEEDBACK.md`. **1,139 offline tests passing**
+(including local HTTP gate-UI socket tests) on Python 3.10-3.15.
 Browser escalation, the humanomation gate (open/list/resume/cancel),
 local extraction, declarative JSON manifest plugins, and the 6-point plugin
 conformance harness are built and working.

@@ -482,7 +482,7 @@ def test_skill_md_command_examples_parse_cleanly(monkeypatch):
 
     for raw in cmd_lines:
         body = raw[len("$CS "):].split(" | ", 1)[0].replace(">/dev/null", "")
-        body = body.replace("[--live]", "--live")
+        body = re.sub(r"\[(--[^\]]+)\]", r"\1", body)
         tokens = shlex.split(body, comments=True)
         tokens = [re.sub(r"<[^>]+>", "stub", t) for t in tokens]
         try:
@@ -491,4 +491,24 @@ def test_skill_md_command_examples_parse_cleanly(monkeypatch):
             continue
         except SystemExit as e:
             raise AssertionError(f"SKILL.md example failed CLI parse ({raw!r}): exit {e.code}") from e
+
+
+def test_no_python310_incompatible_fstring_backslashes():
+    """Guard against PEP 701 f-string backslashes that fail syntax on Python 3.10."""
+    import ast
+
+    root = pathlib.Path(__file__).resolve().parent.parent
+    bad: list[str] = []
+    for base_dir in ("evidence_search", "tests"):
+        for py in sorted((root / base_dir).rglob("*.py")):
+            src = py.read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=str(py))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.JoinedStr):
+                    for val in node.values:
+                        if isinstance(val, ast.FormattedValue):
+                            seg = ast.get_source_segment(src, val) or ""
+                            if "\\" in seg:
+                                bad.append(f"{py.relative_to(root)}:{node.lineno}: {seg}")
+    assert not bad, "Python 3.10-incompatible backslash inside f-string expression:\n" + "\n".join(bad)
 

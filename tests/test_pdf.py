@@ -94,6 +94,6 @@ def test_remote_pdf_is_refetched_as_bytes(monkeypatch):
     a perfect text layer fell back to OCR. The bytes must come off the wire
     undecoded."""
     import inspect
-    import evidence_search.cli as cli
-    src = inspect.getsource(cli.main)
+    from evidence_search.core import extract
+    src = inspect.getsource(extract.extract_target)
     assert "binary=True" in src, "remote PDF path must re-fetch as bytes"

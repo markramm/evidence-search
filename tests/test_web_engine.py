@@ -62,16 +62,18 @@ def test_zero_daemon_web_client_providers(tmp_path, monkeypatch):
     assert hit.results[0].title == "Court Record"
     assert hit.results[0].engines == ["mwmbl"]
 
-    # 2. Bare [] only certifies VerifiedAbsence when the wikipedia control probe is healthy
+    # 2. Bare [] on Mwmbl downgrades to RateLimited (never VerifiedAbsence, #27) when
+    #    control probe passes, and returns AccessBlocker when the control probe fails.
     def _empty_mwmbl(url, *, source, query="", **kw):
         if "s=wikipedia" in url:
             return mwmbl_payload, None
         return "[]", None
 
     monkeypatch.setattr(web, "fetch", _empty_mwmbl)
-    absence = web.search("zzzzunlikely", store=s, limiter=L, use_cache=False)
-    assert isinstance(absence, VerifiedAbsence)
-    assert absence.probes
+    mwmbl_empty = web.search("zzzzunlikely", store=s, limiter=L, use_cache=False)
+    assert not isinstance(mwmbl_empty, VerifiedAbsence)
+    assert isinstance(mwmbl_empty, RateLimited)
+    assert mwmbl_empty.coverage.rate_limited == ["web:general-index"]
 
     monkeypatch.setattr(web, "fetch", lambda *a, **k: ("[]", None))
     refused = web.search("zzzzbroken", store=s, limiter=L, use_cache=False)
@@ -190,8 +192,33 @@ def test_web_mwmbl_span_flattening_dedup_and_wikipedia_control_query(tmp_path, m
     monkeypatch.setattr(web, "fetch", _wiki_control)
     s, L = _kit(tmp_path)
     out = web.search("wikipedia", store=s, limiter=L, use_cache=False)
-    assert isinstance(out, VerifiedAbsence)
+    assert not isinstance(out, VerifiedAbsence)
+    assert isinstance(out, RateLimited)
     assert any("s=python" in u for u in seen_urls)
+
+
+def test_mwmbl_empty_cannot_yield_verified_absence(tmp_path, monkeypatch):
+    """Issue #27: healthy Mwmbl returning [] must never certify VerifiedAbsence or Hit or cache an absence."""
+    calls = 0
+
+    def _healthy_empty(url, *, source, query="", **kw):
+        nonlocal calls
+        calls += 1
+        if "s=wikipedia" in url:
+            return json.dumps([{"url": "https://en.wikipedia.org/", "title": "Wikipedia"}]), None
+        return "[]", None
+
+    monkeypatch.setattr(web, "fetch", _healthy_empty)
+    s, L = _kit(tmp_path)
+    out1 = web.search("obscure local contractor", provider="mwmbl", store=s, limiter=L, use_cache=True)
+    assert isinstance(out1, RateLimited)
+    assert not isinstance(out1, (VerifiedAbsence, Hit))
+    assert "VerifiedAbsence" in out1.detail
+
+    # Must not be cached as a VerifiedAbsence on subsequent calls.
+    out2 = web.search("obscure local contractor", provider="mwmbl", store=s, limiter=L, use_cache=True)
+    assert isinstance(out2, RateLimited)
+    assert calls >= 4
 
 
 def test_web_brave_pagination_empty_variants_and_malformed_rejection(tmp_path, monkeypatch):
@@ -307,12 +334,6 @@ def test_cli_web_subcommand_end_to_end(tmp_path, monkeypatch, capsys):
     assert data["results"][0]["url"] == "https://www.courtlistener.com/"
 
 
-@pytest.fixture(autouse=True)
-def _isolated_key_files(tmp_path_factory, monkeypatch):
-    """Keep a real ~/.config/<provider>/api_key from changing provider selection in tests."""
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path_factory.mktemp("xdg-empty")))
-
-
 def test_web_key_file_fallback_and_env_precedence(tmp_path, monkeypatch):
     """A key file under <config>/<provider>/api_key is used when the env var is unset; env wins."""
     for var in ("SEARXNG_URL", "BRAVE_API_KEY", "SERPER_API_KEY", "TAVILY_API_KEY"):
@@ -355,7 +376,7 @@ def test_web_brave_freshness_and_goggles_params(tmp_path, monkeypatch):
 
 
 def test_web_freshness_validation_and_non_brave_refusal(tmp_path, monkeypatch):
-    """A malformed freshness is refused; freshness/goggles on a non-Brave provider are refused, not ignored."""
+    """A malformed freshness is refused; freshness/goggles on non-Brave return AccessBlocker (WRONG_ID_TYPE)."""
     for var in ("SEARXNG_URL", "BRAVE_API_KEY", "SERPER_API_KEY", "TAVILY_API_KEY"):
         monkeypatch.delenv(var, raising=False)
     s, L = _kit(tmp_path)
@@ -363,6 +384,13 @@ def test_web_freshness_validation_and_non_brave_refusal(tmp_path, monkeypatch):
         web._check_freshness("last-week")
     assert web._check_freshness("pw") == "pw"
     with pytest.raises(ValueError):
-        web.search("x", provider="mwmbl", store=s, limiter=L, use_cache=False, freshness="pw")
-    with pytest.raises(ValueError):
         web._goggle_values(["a", "b", "c", "d"])
+
+    blk_non_brave = web.search("x", provider="mwmbl", store=s, limiter=L, use_cache=False, freshness="pw")
+    assert isinstance(blk_non_brave, AccessBlocker)
+    assert blk_non_brave.mechanism is Blocker.WRONG_ID_TYPE
+
+    monkeypatch.setenv("BRAVE_API_KEY", "brave-key")
+    blk_bad_fresh = web.search("x", provider="brave", store=s, limiter=L, use_cache=False, freshness="bad")
+    assert isinstance(blk_bad_fresh, AccessBlocker)
+    assert blk_bad_fresh.mechanism is Blocker.WRONG_ID_TYPE

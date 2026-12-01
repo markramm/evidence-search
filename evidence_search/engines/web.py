@@ -11,10 +11,13 @@ Provider resolution (`--provider auto`, the default):
   4. `$TAVILY_API_KEY`                   -> Tavily Search REST API.
   5. Otherwise (zero-config default)     -> Mwmbl keyless JSON API.
 
-Mwmbl returns a bare JSON list `[]` on zero hits, so `_parse_mwmbl` refuses to
-certify an absence on `[]` unless a positive control query (`s=wikipedia`)
-succeeds — preventing an empty/degraded error array from masquerading as a
-`VerifiedAbsence`.
+Mwmbl returns a bare JSON list `[]` on zero hits. Because Mwmbl is a small
+community index that misses most mainstream news, trade press, and government
+pages, `_parse_mwmbl` raises `_MwmblVerifiedEmpty` on a live-verified `[]` so
+`web.search` downgrades to incomplete coverage (`RateLimited`) instead of
+certifying a general-web `VerifiedAbsence` (#27). When Mwmbl returns `[]` and
+the `s=wikipedia` control query fails, it still raises `ValueError` so degraded
+responses become `AccessBlocker`.
 """
 from __future__ import annotations
 
@@ -179,7 +182,7 @@ def _dedup_results(rows: list[Result], limit: int) -> list[Result]:
 
 
 def _verify_mwmbl_available(query: str) -> bool:
-    """Confirm Mwmbl is returning live search rows before certifying `[]` as an absence."""
+    """Confirm Mwmbl is returning live search rows before classifying bare `[]`."""
     ctrl = "python" if query.strip().lower() == "wikipedia" else "wikipedia"
     ctrl_url = f"{MWMBL_URL}?{urlencode({'s': ctrl})}"
     body, blocked = fetch(ctrl_url, source=SOURCE, query=f"ctrl:{ctrl}")
@@ -195,6 +198,10 @@ def _verify_mwmbl_available(query: str) -> bool:
         and isinstance(data[0], dict)
         and bool(data[0].get("url"))
     )
+
+
+class _MwmblVerifiedEmpty(Exception):
+    """Mwmbl answered cleanly with `[]`, but cannot certify general-web absence."""
 
 
 def _parse_mwmbl(
@@ -213,7 +220,7 @@ def _parse_mwmbl(
 
     if len(data) == 0:
         if verify_empty_fn is not None and verify_empty_fn():
-            return RecognizedEmpty("mwmbl: [] verified")
+            raise _MwmblVerifiedEmpty()
         raise ValueError("Mwmbl returned bare [] without availability verification")
 
     valid_rows = [r for r in data if isinstance(r, dict) and str(r.get("url") or "").strip()]
@@ -475,12 +482,21 @@ def search(
                 ),
             )
 
-    fresh = _check_freshness(freshness)
-    goggle_vals = _goggle_values(goggles)
-    if (fresh or goggle_vals) and prov != "brave":
-        raise ValueError(
-            f"freshness and goggles are Brave options; provider {prov!r} would ignore them "
-            "and return undated, unranked results (pass --provider brave or omit them)"
+    try:
+        fresh = _check_freshness(freshness)
+        goggle_vals = _goggle_values(goggles)
+        if (fresh or goggle_vals) and prov != "brave":
+            raise ValueError(
+                f"freshness and goggles are Brave options; provider {prov!r} would ignore them "
+                "and return undated, unranked results (pass --provider brave or omit them)"
+            )
+    except (ValueError, OSError) as e:
+        return AccessBlocker(
+            query=query,
+            coverage=Coverage(queried=[SOURCE], errored={SOURCE: "bad-options"}),
+            mechanism=Blocker.WRONG_ID_TYPE,
+            url="",
+            detail=str(e),
         )
 
     headers: dict[str, str] | None = None
@@ -540,29 +556,54 @@ def search(
         )
         parse_fn = lambda body: _parse_tavily(body, limit=cap)  # noqa: E731
 
+    prov_not_searched = list(NOT_SEARCHED)
+    if prov == "mwmbl":
+        prov_not_searched.append(
+            "most of the mainstream web: Mwmbl is a small community index "
+            "(mainstream news, trade press, and government pages are largely absent)"
+        )
     prov_caveats = list(STANDING_CAVEATS) + [f"Active web provider: {prov}."]
-    return run_source(
-        query,
-        source=SOURCE,
-        url=url,
-        searched=f"web ({prov}) for {query!r}",
-        parse=parse_fn,
-        store=store,
-        limiter=limiter,
-        use_cache=use_cache,
-        index_origin=index_origin,
-        cache_params={
-            "provider": prov,
-            "categories": categories,
-            "pageno": pageno,
-            "limit": cap,
-            "freshness": fresh or "",
-            "goggles": goggle_vals,
-        },
-        headers=headers,
-        transport=transport,
-        exact_match_supported=False,
-        corpus=CORPUS,
-        not_searched=NOT_SEARCHED,
-        caveats=prov_caveats,
-    )
+    try:
+        return run_source(
+            query,
+            source=SOURCE,
+            url=url,
+            searched=f"web ({prov}) for {query!r}",
+            parse=parse_fn,
+            store=store,
+            limiter=limiter,
+            use_cache=use_cache,
+            index_origin=index_origin,
+            cache_params={
+                "provider": prov,
+                "categories": categories,
+                "pageno": pageno,
+                "limit": cap,
+                "freshness": fresh or "",
+                "goggles": goggle_vals,
+            },
+            headers=headers,
+            transport=transport,
+            exact_match_supported=False,
+            corpus=CORPUS,
+            not_searched=prov_not_searched,
+            caveats=prov_caveats,
+        )
+    except _MwmblVerifiedEmpty:
+        return RateLimited(
+            query=query,
+            coverage=Coverage(
+                queried=["web:mwmbl", "web:general-index"],
+                responsive=["web:mwmbl"],
+                rate_limited=["web:general-index"],
+                indexes=["mwmbl"],
+            ),
+            source=SOURCE,
+            retry_after_s=None,
+            detail=(
+                "Mwmbl returned 0 hits, and Mwmbl is a small community index that "
+                "misses most mainstream news, trade press, and government pages -- "
+                "cannot certify a general-web VerifiedAbsence without BRAVE_API_KEY, "
+                "SERPER_API_KEY, TAVILY_API_KEY, or SEARXNG_URL."
+            ),
+        )

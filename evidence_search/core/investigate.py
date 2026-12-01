@@ -195,6 +195,8 @@ def run_single_source(
             use_cache,
             provider=ex.get("provider", "auto"),
             limit=cap,
+            freshness=ex.get("freshness"),
+            goggles=ex.get("goggles"),
         ),
         "oscn": _oscn,
         "courtlistener": _courtlistener,
@@ -471,7 +473,8 @@ def format_investigation_report(report: dict[str, Any]) -> str:
     if summ["verified_absence_sources"]:
         lines.append("\nBounded verified absences:")
         for src in summ["verified_absence_sources"]:
-            lines.append(f"  [{src}] 0 matches")
+            note = " (leaks only — does not rule out non-leaked offshore entities)" if src == "icij" else ""
+            lines.append(f"  [{src}] 0 matches{note}")
 
     if summ["incomplete_sources"]:
         lines.append("\nIncomplete / blocked sources (DO NOT claim negative):")

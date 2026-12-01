@@ -39,12 +39,15 @@ _POS_HTTP_FIXTURES: dict[str, str] = {
         '<description>&lt;a href="https://example.org/1"&gt;Headline&lt;/a&gt; Example Times</description>'
         '</item></channel></rss>'
     ),
-    "web.search": json.dumps([{
-        "url": "https://example.gov/report",
-        "title": [{"value": "Probe Report", "is_bold": False}],
-        "extract": [{"value": "Contract summary", "is_bold": False}],
-        "source": "mwmbl",
-    }]),
+    "web.search": json.dumps({
+        "type": "search",
+        "query": {"original": "probe"},
+        "web": {"results": [{
+            "url": "https://example.gov/report",
+            "title": "Probe Report",
+            "description": "Contract summary",
+        }]},
+    }),
     "searxng.search": json.dumps({
         "results": [{"url": "https://example.gov/report", "title": "Probe Report",
                      "content": "Contract summary", "engine": "google"}],
@@ -247,7 +250,7 @@ _POS_HTTP_FIXTURES: dict[str, str] = {
 
 _EMPTY_HTTP_FIXTURES: dict[str, str] = {
     "news_rss.search": "<rss><channel><title>x</title></channel></rss>",
-    "web.search": '[]',
+    "web.search": '{"type": "search", "query": {"original": "probe"}, "web": {"results": []}}',
     "searxng.search": '{"results": [], "unresponsive_engines": []}',
     "crossref.search": '{"message": {"total-results": 0, "items": []}}',
     "federal_register.search": '{"count": 0, "results": []}',
@@ -293,10 +296,21 @@ def _entry_points_for(spec: SourceSpec, tmp_dir: Path) -> list[tuple[str, str, C
         return [("news_rss.search", pol,
                  lambda s, L: news_rss.search("probe", store=s, limiter=L, use_cache=False))]
     if name == "web":
+        import os
         from ..engines import web
-        return [("web.search", pol,
-                 lambda s, L: web.search("probe", provider="mwmbl",
-                                         store=s, limiter=L, use_cache=False))]
+
+        def _web_brave_probe(s, L):
+            prev = os.environ.get("BRAVE_API_KEY")
+            os.environ["BRAVE_API_KEY"] = "conformance-test-key"
+            try:
+                return web.search("probe", provider="brave", store=s, limiter=L, use_cache=False)
+            finally:
+                if prev is None:
+                    os.environ.pop("BRAVE_API_KEY", None)
+                else:
+                    os.environ["BRAVE_API_KEY"] = prev
+
+        return [("web.search", pol, _web_brave_probe)]
     if name == "oscn":
         from ..sources import oscn
         return [("oscn.search", pol,

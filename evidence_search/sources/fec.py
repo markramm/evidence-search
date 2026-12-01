@@ -44,19 +44,16 @@ search already warns about.
 """
 from __future__ import annotations
 
-import os
 import re
 import sqlite3
 import time
 import zipfile
 from pathlib import Path
 
-import httpx
-
-from ..core.http import retry_after_seconds
+from ..core.bulk import bulk_root, check_bulk_cache, download_bulk_file, open_index_db
 from ..core.limits import Limiter
 from ..core.results import (AccessBlocker, Blocker, Coverage, Hit, Probe,
-                            RateLimited, Result, absence_meta, replay_cached,
+                            RateLimited, Result, absence_meta,
                             verified_absence)
 from ..core.store import Store, cache_key
 
@@ -120,18 +117,11 @@ def _cache_dir() -> Path:
     gitignore by hand; .gitignore still carries a belt-and-suspenders entry
     for anyone who points the override at a path under the repo.
     """
-    override = os.environ.get("EVIDENCE_FEC_CACHE")
-    return Path(override) if override else Path.home() / ".evidence-search" / "fec_bulk"
+    return bulk_root(SOURCE, "EVIDENCE_FEC_CACHE")
 
 
 def conn_for(cache_dir: Path | None = None) -> sqlite3.Connection:
-    d = cache_dir or _cache_dir()
-    d.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(d / "index.db")
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.executescript(SCHEMA)
-    return conn
+    return open_index_db(cache_dir or _cache_dir(), SCHEMA)
 
 
 def _bulk_url(base: str, cycle: int) -> str:
@@ -180,43 +170,14 @@ def _parse_row(base: str, line: str) -> dict | None:
 
 def _download(base: str, cycle: int, cache_dir: Path, timeout: float = 180.0):
     """Download+cache one bulk zip. Returns (path, None) or (None, Outcome)."""
-    raw_dir = cache_dir / "raw"
-    raw_dir.mkdir(parents=True, exist_ok=True)
-    dest = raw_dir / f"{base}{cycle}.zip"
-    if dest.exists() and dest.stat().st_size > 0:
-        return dest, None
-    url = _bulk_url(base, cycle)
-    try:
-        with httpx.stream("GET", url, timeout=timeout, follow_redirects=True,
-                          headers={"User-Agent": "evidence-search"}) as r:
-            if r.status_code == 404:
-                return None, AccessBlocker(
-                    query=f"{base}{cycle}", coverage=Coverage(queried=[SOURCE], errored={SOURCE: "not-found"}),
-                    mechanism=Blocker.NOT_FOUND, url=url,
-                    detail=f"no {base} bulk file published for cycle {cycle}")
-            if r.status_code == 429:
-                ra = retry_after_seconds(r.headers.get("Retry-After"))
-                return None, RateLimited(
-                    query=f"{base}{cycle}", coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE]),
-                    source=SOURCE, retry_after_s=ra, detail="HTTP 429")
-            if r.status_code >= 400:
-                return None, AccessBlocker(
-                    query=f"{base}{cycle}", coverage=Coverage(queried=[SOURCE], errored={SOURCE: "status"}),
-                    mechanism=Blocker.SERVER_ERROR, url=url, detail=f"HTTP {r.status_code}")
-            tmp = dest.with_suffix(".part")
-            with open(tmp, "wb") as fh:
-                for chunk in r.iter_bytes():
-                    fh.write(chunk)
-            tmp.rename(dest)
-    except httpx.TimeoutException as e:
-        return None, RateLimited(
-            query=f"{base}{cycle}", coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE]),
-            source=SOURCE, retry_after_s=60, detail=f"timeout: {e}")
-    except httpx.HTTPError as e:
-        return None, AccessBlocker(
-            query=f"{base}{cycle}", coverage=Coverage(queried=[SOURCE], errored={SOURCE: "http"}),
-            mechanism=Blocker.SERVER_ERROR, url=url, detail=str(e))
-    return dest, None
+    dest = cache_dir / "raw" / f"{base}{cycle}.zip"
+    return download_bulk_file(
+        _bulk_url(base, cycle),
+        dest,
+        source=SOURCE,
+        query=f"{base}{cycle}",
+        timeout=timeout,
+    )
 
 
 def _index_rows(conn: sqlite3.Connection, base: str, cycle: int, rows: list[dict]) -> int:
@@ -263,6 +224,25 @@ def is_indexed(conn: sqlite3.Connection, base: str, cycle: int) -> bool:
     return conn.execute(
         "SELECT 1 FROM fec_indexed_files WHERE file=? AND cycle=?", (base, cycle)
     ).fetchone() is not None
+
+
+def _fec_freshness_caveat(conn: sqlite3.Connection, pairs: list[tuple[str, int]]) -> str | None:
+    if not pairs:
+        return None
+    now = time.time()
+    parts: list[str] = []
+    for base, cyc in pairs:
+        row = conn.execute(
+            "SELECT indexed_at FROM fec_indexed_files WHERE file=? AND cycle=?",
+            (base, cyc),
+        ).fetchone()
+        if row and row[0] is not None:
+            age_s = max(0.0, now - float(row[0]))
+            age_txt = f"{int(age_s // 86400)}d ago" if age_s >= 48 * 3600 else f"{int(age_s // 3600)}h ago"
+            parts.append(f"{base}{cyc} indexed {age_txt}")
+    if not parts:
+        return None
+    return f"Local bulk index freshness: {'; '.join(parts)}."
 
 
 def ensure_indexed(base: str, cycle: int, conn: sqlite3.Connection, cache_dir: Path,
@@ -386,15 +366,16 @@ def between(from_committee: str, to_committee: str, cycle_from: int, cycle_to: i
     cycles = _cycles_in_range(cycle_from, cycle_to)
     query = f"{from_committee} -> {to_committee}, cycles {cycle_from}-{cycle_to}"
 
-    key = None
-    if use_cache:
-        key = cache_key(SOURCE, query, cycles=",".join(map(str, cycles)))
-        entry = store.get_entry(key, with_meta=True)
-        if entry is not None:
-            replayed = replay_cached(query, entry[0], entry[1], source=SOURCE,
-                                     searched=f"FEC transactions ({query})", meta=entry[2])
-            if replayed is not None:
-                return replayed
+    key = cache_key(SOURCE, query, cycles=",".join(map(str, cycles)))
+    if (cached := check_bulk_cache(
+        query,
+        source=SOURCE,
+        searched=f"FEC transactions ({query})",
+        store=store,
+        use_cache=use_cache,
+        cache_params={"cycles": ",".join(map(str, cycles))},
+    )) is not None:
+        return cached
 
     conn = conn_for(cache_dir)
     try:
@@ -411,6 +392,7 @@ def between(from_committee: str, to_committee: str, cycle_from: int, cycle_to: i
         if not indexed:
             return next(iter(failed.values()))
 
+        freshness_note = _fec_freshness_caveat(conn, indexed)
         rows = _rows_between(conn, from_committee, to_committee, cycles)
     finally:
         conn.close()
@@ -456,11 +438,12 @@ def between(from_committee: str, to_committee: str, cycle_from: int, cycle_to: i
                            "(committee->committee), both directions",
                     result_count=len(rows), exact_match_supported=True, at=time.time())]
 
+    abs_caveats = [freshness_note] if freshness_note else []
     if not rows:
-        if use_cache and key and cov.is_clean:
+        if use_cache and cov.is_clean:
             try:
                 store.put(key, SOURCE, [], ttl_s=86400,
-                         meta=absence_meta(probes, not_searched, [],
+                         meta=absence_meta(probes, not_searched, abs_caveats,
                                            "fec_transactions: 0 matching rows in indexed cycles"))
             except Exception:
                 pass
@@ -468,7 +451,7 @@ def between(from_committee: str, to_committee: str, cycle_from: int, cycle_to: i
             query, cov,
             f"no transactions between {from_committee} and {to_committee} in "
             f"FEC bulk data, cycles {cycle_from}-{cycle_to}",
-            probes=probes, not_searched=not_searched, caveats=[])
+            probes=probes, not_searched=not_searched, caveats=abs_caveats)
 
     results = [_row_result(r, totals, id(r) in basis_ids) for r in rows]
     for res, raw_row in zip(results, rows):
@@ -478,7 +461,7 @@ def between(from_committee: str, to_committee: str, cycle_from: int, cycle_to: i
                 store.put_record(rid, SOURCE, query, raw_row)
             except Exception:
                 pass
-    if use_cache and key and cov.is_clean:
+    if use_cache and cov.is_clean:
         try:
             store.put(key, SOURCE, [r.__dict__ for r in results], ttl_s=86400)
         except Exception as e:
@@ -497,11 +480,22 @@ def lookup_committee(name: str, cycle_from: int, cycle_to: int,
     cache_dir = cache_dir or _cache_dir()
     store = store or Store()
     limiter = limiter or Limiter(store)
+    cycles = _cycles_in_range(cycle_from, cycle_to)
+    query = f"committee name {name!r}, cycles {cycle_from}-{cycle_to}"
+    c_params = {"mode": "committee", "cycles": ",".join(map(str, cycles))}
+    key = cache_key(SOURCE, query, **c_params)
+    if (cached := check_bulk_cache(
+        query,
+        source=SOURCE,
+        searched=f"FEC committee lookup ({query})",
+        store=store,
+        use_cache=use_cache,
+        cache_params=c_params,
+    )) is not None:
+        return cached
+
     conn = conn_for(cache_dir)
     try:
-        cycles = _cycles_in_range(cycle_from, cycle_to)
-        query = f"committee name {name!r}, cycles {cycle_from}-{cycle_to}"
-
         indexed, failed = [], {}
         for cyc in cycles:
             ok, err = ensure_indexed("cm", cyc, conn, cache_dir, limiter)
@@ -512,6 +506,7 @@ def lookup_committee(name: str, cycle_from: int, cycle_to: int,
         if not indexed:
             return next(iter(failed.values()))
 
+        freshness_note = _fec_freshness_caveat(conn, [("cm", c) for c in indexed])
         rows = conn.execute(
             "SELECT DISTINCT cmte_id, cmte_nm, cmte_st, cmte_tp, cmte_pty, cand_id "
             "FROM fec_committees WHERE cycle IN ({}) AND UPPER(cmte_nm) LIKE ?".format(
@@ -533,11 +528,21 @@ def lookup_committee(name: str, cycle_from: int, cycle_to: int,
                     corpus="FEC committee master file (cm.txt), substring match on name",
                     result_count=len(rows), exact_match_supported=False, at=time.time())]
 
+    caveats = ["name search is a case-insensitive SUBSTRING match"]
+    if freshness_note:
+        caveats.append(freshness_note)
     if not rows:
+        if use_cache and cov.is_clean:
+            try:
+                store.put(key, SOURCE, [], ttl_s=86400,
+                          meta=absence_meta(probes, not_searched, caveats,
+                                            "fec_committees: 0 matching committees in indexed cycles"))
+            except Exception:
+                pass
         return verified_absence(
             query, cov, f"no committee name matching {name!r} in cycles {cycle_from}-{cycle_to}",
             probes=probes, not_searched=not_searched,
-            caveats=["name search is a case-insensitive SUBSTRING match"])
+            caveats=caveats)
 
     distinct_ids = sorted({r[0] for r in rows})
     warning = (
@@ -567,4 +572,9 @@ def lookup_committee(name: str, cycle_from: int, cycle_to: int,
                   "multiple_committees_warning": warning,
                   "entity_caveat": warning},
         ))
+    if use_cache and cov.is_clean:
+        try:
+            store.put(key, SOURCE, [r.__dict__ for r in results], ttl_s=86400)
+        except Exception as e:
+            cov.cache_write_refused = str(e)
     return Hit(query=query, coverage=cov, results=results, probes=probes)

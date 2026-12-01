@@ -905,11 +905,19 @@ def main(argv=None) -> int:
     a = p.parse_args(_argv)
     if a.wait_max < 0:
         p.error("--wait-max must be 0 or more seconds")
-    store = Store(); limiter = Limiter(store); use_cache = not a.no_cache
-    if getattr(a, "wait", False):
-        limiter.wait_for_spacing = True
-    limiter.wait_max_s = a.wait_max
+    store = Store()
+    try:
+        limiter = Limiter(store)
+        use_cache = not a.no_cache
+        if getattr(a, "wait", False):
+            limiter.wait_for_spacing = True
+        limiter.wait_max_s = a.wait_max
+        return _run_parsed(a, store, limiter, use_cache, _dynamic_plugins)
+    finally:
+        store.close()
 
+
+def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plugins: dict) -> int:
     src_rc = _dispatch_source_cmd(a, store, limiter, use_cache, _dynamic_plugins)
     if src_rc is not None:
         return src_rc
@@ -1078,127 +1086,36 @@ def main(argv=None) -> int:
         return _emit(res, a.json)
 
     if a.cmd == "extract":
-        from pathlib import Path as _P
         from .core import extract as _x
         from .core.http import fetch as _fetch
-        from .core.results import Blocker as _Blocker
 
-        _pdf_provenance = None
-        _render_backend = None
-        is_url = a.target.startswith(("http://", "https://"))
-        if is_url:
-            from .core import browser as _b
-            cdp_active = bool((os.environ.get(_b.CDP_ENV) or "").strip())
-            if a.browser:
-                if _b.host_allowed(a.target)[0] or cdp_active:
-                    _, _refused = _reserve_fetch(limiter, a.target, via_browser=True)
-                    if _refused:
-                        return _emit(_refused, a.json)
-                _render_backend = _b.current_backend(headless=True)
-                raw, out = _b.fetch(a.target, source="extract", query=a.target,
-                                    store=store, allow_ungated_js=cdp_active)
-            else:
-                _bucket, _refused = _reserve_fetch(limiter, a.target)
-                if _refused:
-                    return _emit(_refused, a.json)
-                raw, out = _fetch(a.target, source=_bucket, query=a.target)
-                limiter.note_outcome(_bucket, out, count_failure=False)
-                # Issue #26: when an optional CDP render backend is configured
-                # (EVIDENCE_BROWSER_CDP) and the plain fetch hit an ungated
-                # JS-only SPA shell, returned <200 visible chars with no blocker,
-                # or returned a script-driven page where --grep found 0 matches
-                # in the unhydrated SSR shell, render through the CDP backend.
-                _needs_cdp = False
-                if cdp_active:
-                    if out is not None and isinstance(out, AccessBlocker) and out.mechanism is _Blocker.JS_ONLY:
-                        _needs_cdp = True
-                    elif out is None and raw and not raw.lstrip()[:5].startswith("%PDF"):
-                        if len(_x.page_text(raw)) < EXTRACT_MIN_VISIBLE_CHARS:
-                            _needs_cdp = True
-                        elif a.grep and "<script" in raw.lower():
-                            _pre = [m for m in _x.grep(raw, a.grep, is_html=True)
-                                    if m["pattern"] != "__truncated__"]
-                            if not _pre:
-                                _needs_cdp = True
-                if _needs_cdp:
-                    _, _refused = _reserve_fetch(limiter, a.target, via_browser=True)
-                    if not _refused:
-                        b_raw, b_out = _b.fetch(a.target, source="extract", query=a.target,
-                                                store=store, allow_ungated_js=True)
-                        if b_raw and not b_out:
-                            raw, out = b_raw, None
-                            _render_backend = _b.current_backend(headless=True)
-            if out:
-                return _emit(out, a.json)
+        res = _x.extract_target(
+            a.target,
+            store=store,
+            limiter=limiter,
+            grep_patterns=a.grep,
+            want_ids=a.ids,
+            want_tables=a.tables,
+            want_text=a.text,
+            max_chars=a.max_chars,
+            use_browser=a.browser,
+            allow_ocr=not a.no_ocr,
+            ocr_pages=a.ocr_pages,
+            fetch_wait_s=FETCH_WAIT_S,
+            min_visible_chars=EXTRACT_MIN_VISIBLE_CHARS,
+            http_fetch=_fetch,
+            read_pdf_fn=_read_pdf,
+        )
+        if res.get("file_not_found"):
+            raise FileNotFoundError(f"No such file or directory: {res['file_not_found']}")
+        if res.get("outcome") is not None:
+            return _emit(res["outcome"], a.json)
 
-            if raw and raw.lstrip()[:5].startswith("%PDF"):
-                import tempfile as _tf
-                _bucket, _refused = _reserve_fetch(limiter, a.target)
-                if _refused:
-                    return _emit(_refused, a.json)
-                _bin, _berr = _fetch(a.target, source=_bucket, query=a.target, binary=True)
-                limiter.note_outcome(_bucket, _berr, count_failure=False)
-                if _berr:
-                    return _emit(_berr, a.json)
-                with _tf.NamedTemporaryFile(suffix=".pdf", delete=False) as _tmp:
-                    _tmp.write(_bin)
-                    _tmp_path = _P(_tmp.name)
-                try:
-                    raw, _prov, _pdf_blocked = _read_pdf(
-                        _tmp_path, a.target, not a.no_ocr, a.ocr_pages, "remote PDF")
-                finally:
-                    _tmp_path.unlink(missing_ok=True)
-                if _pdf_blocked:
-                    return _emit(_pdf_blocked, a.json)
-                _pdf_provenance = _prov
-        else:
-            _path = _P(a.target).expanduser()
-            _head = b""
-            try:
-                with open(_path, "rb") as _fh:
-                    _head = _fh.read(5)
-            except OSError:
-                pass
-            if _head.startswith(b"%PDF"):
-                raw, _prov, _pdf_blocked = _read_pdf(
-                    _path, a.target, not a.no_ocr, a.ocr_pages)
-                if _pdf_blocked:
-                    return _emit(_pdf_blocked, a.json)
-                _pdf_provenance = _prov
-            else:
-                raw = _path.read_text(errors="replace")
-        is_html = (is_url or a.target.endswith((".html", ".htm"))) and not _pdf_provenance
-
-        payload = {}
-        if a.grep:
-            payload["matches"] = _x.grep(raw, a.grep, is_html=is_html)
-            _found = [m for m in payload["matches"] if m["pattern"] != "__truncated__"]
-            _visible = len(_x.page_text(raw)) if is_html else len(raw.strip())
-            if not _found and is_html and _visible < EXTRACT_MIN_VISIBLE_CHARS:
-                from .core.results import AccessBlocker as _AB, Blocker as _B, Coverage as _Cv
-                return _emit(_AB(
-                    query=a.target,
-                    coverage=_Cv(queried=["extract"], errored={"extract": "no-visible-text"}),
-                    mechanism=_B.SERVER_ERROR, url=a.target,
-                    detail=(f"Only {_visible} characters of visible text were served "
-                            f"({len(raw):,} characters fetched). That is too little to "
-                            "be the document: a stub, a script-rendered page or an "
-                            "unrecognised wall. NO MATCHES here is NOT an absence. "
-                            "Run with --text to see what was served."
-                            + ("" if (not is_url or a.browser) else
-                               " Then retry with --browser."))), a.json)
-        if a.ids:
-            payload["identifiers"] = _x.identifiers(raw, is_html=is_html)
-        if a.tables:
-            payload["tables"] = _x.tables(raw) if is_html else []
-        if a.text or not payload:
-            payload["text"] = _x.page_text(raw, a.max_chars) if is_html else raw[:a.max_chars or None]
-
-        if _pdf_provenance:
-            payload["provenance"] = _pdf_provenance
-        if _render_backend:
-            payload["render_backend"] = _render_backend
-        stats = _x.savings(raw, json.dumps(payload, default=str))
+        payload = res["payload"]
+        _pdf_provenance = res["pdf_provenance"]
+        _render_backend = res["render_backend"]
+        _visible = res["visible"]
+        stats = res["stats"]
         if a.json:
             print(json.dumps({"target": a.target, **payload, "savings": stats}, indent=2, default=str))
         else:

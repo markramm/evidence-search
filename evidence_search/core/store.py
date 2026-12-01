@@ -198,6 +198,12 @@ class Store:
             conn.close()
             self.conn = None
 
+    def __enter__(self) -> "Store":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
     # ---- cache -------------------------------------------------------------
     def get(self, key: str):
         row = self.conn.execute(

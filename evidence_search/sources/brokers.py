@@ -14,7 +14,14 @@ from pathlib import Path
 import re
 import sqlite3
 
-from ..core.bulk import bulk_root, check_bulk_cache, finalize_bulk_query, open_index_db
+from ..core.bulk import (
+    bulk_freshness_caveat,
+    bulk_root,
+    check_bulk_cache,
+    finalize_bulk_query,
+    mark_bulk_indexed,
+    open_index_db,
+)
 from ..core.http import fetch
 from ..core.limits import Limiter
 from ..core.registry import spec_bounds
@@ -155,6 +162,16 @@ def index_brokers(conn: sqlite3.Connection, rows: list[dict], *, state: str | No
                 for r in rows
             ],
         )
+    if state:
+        mark_bulk_indexed(conn, state.upper(), len(rows))
+    else:
+        counts_by_state: dict[str, int] = {}
+        for r in rows:
+            st_k = str(r.get("state") or "").upper()
+            if st_k:
+                counts_by_state[st_k] = counts_by_state.get(st_k, 0) + 1
+        for st_k, cnt in counts_by_state.items():
+            mark_bulk_indexed(conn, st_k, cnt)
     return len(rows)
 
 
@@ -228,6 +245,8 @@ def search(query: str, *, state: str = "all", exact_only: bool = False,
                 rows = parse_brokers_payload(body or "", default_state=st_code)
                 if rows:
                     index_brokers(conn, rows, state=st_code)
+                else:
+                    mark_bulk_indexed(conn, st_code, 0)
             except ValueError as e:
                 return AccessBlocker(
                     query=q_clean,
@@ -258,6 +277,8 @@ def search(query: str, *, state: str = "all", exact_only: bool = False,
         ).fetchall()
         tot_row = conn.execute(f"SELECT COUNT(*) FROM data_brokers WHERE {where_sql}", tuple(sql_params)).fetchone()
         total_matches = int(tot_row[0]) if tot_row else len(matched)
+        target_keys = [st for st in target_states if st in STATE_FEEDS]
+        freshness_note, _ = bulk_freshness_caveat(conn, target_keys)
     finally:
         conn.close()
 
@@ -294,6 +315,9 @@ def search(query: str, *, state: str = "all", exact_only: bool = False,
             index_origin=["own-index"],
             meta={**rec_payload, "record_id": rid, "total_matches": total_matches},
         ))
+    caveats = list(STANDING_CAVEATS)
+    if freshness_note:
+        caveats.append(freshness_note)
     return finalize_bulk_query(
         q_clean,
         source=SOURCE,
@@ -303,7 +327,7 @@ def search(query: str, *, state: str = "all", exact_only: bool = False,
         probe_params=probe_params,
         corpus=CORPUS,
         not_searched=NOT_SEARCHED,
-        caveats=STANDING_CAVEATS,
+        caveats=caveats,
         store=store,
         use_cache=use_cache,
         exact_match_supported=True,

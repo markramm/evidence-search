@@ -31,10 +31,12 @@ import sqlite3
 import zipfile
 
 from ..core.bulk import (
+    bulk_freshness_caveat,
     bulk_root,
     check_bulk_cache,
     download_bulk_file,
     finalize_bulk_query,
+    mark_bulk_indexed,
     open_index_db,
 )
 from ..core.http import fetch
@@ -236,6 +238,7 @@ def index_fara_rows(conn: sqlite3.Connection, rows: list[dict]) -> int:
                 for r in rows
             ],
         )
+    mark_bulk_indexed(conn, SOURCE, len(rows))
     return len(rows)
 
 
@@ -315,6 +318,8 @@ def search(query: str = "", *, principal: str | None = None,
                 rows = parse_fara_payload(body or "")
                 if rows:
                     index_fara_rows(conn, rows)
+                else:
+                    mark_bulk_indexed(conn, SOURCE, 0)
             except ValueError as e:
                 return AccessBlocker(
                     query=label,
@@ -358,6 +363,7 @@ def search(query: str = "", *, principal: str | None = None,
             tuple(sql_params),
         ).fetchone()
         total_matches = int(total_row[0]) if total_row else len(matched)
+        freshness_note, _ = bulk_freshness_caveat(conn, [SOURCE])
     finally:
         conn.close()
 
@@ -406,6 +412,9 @@ def search(query: str = "", *, principal: str | None = None,
             meta={**rec_payload, "record_id": rid, "total_matches": total_matches},
         ))
 
+    caveats = list(STANDING_CAVEATS)
+    if freshness_note:
+        caveats.append(freshness_note)
     return finalize_bulk_query(
         label,
         source=SOURCE,
@@ -415,7 +424,7 @@ def search(query: str = "", *, principal: str | None = None,
         probe_params=probe_params,
         corpus=CORPUS,
         not_searched=NOT_SEARCHED,
-        caveats=STANDING_CAVEATS,
+        caveats=caveats,
         store=store,
         use_cache=use_cache,
         exact_match_supported=True,

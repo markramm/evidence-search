@@ -55,7 +55,58 @@ def open_index_db(cache_dir: Path, schema: str) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.executescript(schema)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS bulk_indexed_meta (
+            dataset_key TEXT PRIMARY KEY,
+            indexed_at REAL NOT NULL,
+            row_count INTEGER NOT NULL
+        )
+        """
+    )
     return conn
+
+
+def mark_bulk_indexed(conn: sqlite3.Connection, dataset_key: str, row_count: int) -> float:
+    """Record when `dataset_key` was indexed in `bulk_indexed_meta`."""
+    now = time.time()
+    conn.execute(
+        "INSERT OR REPLACE INTO bulk_indexed_meta (dataset_key, indexed_at, row_count) "
+        "VALUES (?, ?, ?)",
+        (dataset_key, now, int(row_count)),
+    )
+    conn.commit()
+    return now
+
+
+def bulk_freshness_caveat(
+    conn: sqlite3.Connection, dataset_keys: list[str] | tuple[str, ...] | None = None
+) -> tuple[str | None, float]:
+    """Return `(freshness_caveat, newest_ts)` from `bulk_indexed_meta`, or `(None, 0.0)`."""
+    if dataset_keys:
+        placeholders = ",".join("?" * len(dataset_keys))
+        rows = conn.execute(
+            f"SELECT dataset_key, indexed_at, row_count FROM bulk_indexed_meta "
+            f"WHERE dataset_key IN ({placeholders}) ORDER BY dataset_key",
+            list(dataset_keys),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT dataset_key, indexed_at, row_count FROM bulk_indexed_meta ORDER BY dataset_key"
+        ).fetchall()
+    if not rows:
+        return None, 0.0
+    now = time.time()
+    parts: list[str] = []
+    for k, ts, _cnt in rows:
+        age_s = max(0.0, now - float(ts))
+        if age_s >= 48 * 3600:
+            age_txt = f"{int(age_s // 86400)}d ago"
+        else:
+            age_txt = f"{int(age_s // 3600)}h ago"
+        parts.append(f"{k} indexed {age_txt}")
+    newest = max(float(ts) for _, ts, _ in rows)
+    return f"Local bulk index freshness: {'; '.join(parts)} (pass --refresh to re-download).", newest
 
 
 def download_bulk_file(url: str, dest: Path, *, source: str, query: str,

@@ -123,7 +123,7 @@ $CS gate ui                                        # human gates, in a browser
 $CS gate cancel <token> --reason "test fixture"    # dismiss a stale or test-run human gate
 $CS record <result-id>                             # the FULL upstream record behind a result
 $CS hosts                                          # the browser-tier allow-list (public-records hosts only)
-$CS browser <url> [--headed] [--save page.html]    # real-browser fetch, allow-listed public-records hosts only
+$CS browser <url> --headed --save page.html    # real-browser fetch, allow-listed public-records hosts only
 $CS --json web "query" | jq '.results[].url'
 ```
 

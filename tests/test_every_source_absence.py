@@ -222,6 +222,21 @@ def _datagov_catalog(**kw):
 
 
 def _web(**kw):
+    import os
+    from evidence_search.engines import web
+
+    prev = os.environ.get("BRAVE_API_KEY")
+    os.environ["BRAVE_API_KEY"] = "absence-test-key"
+    try:
+        return web.search("anything", provider="brave", **kw)
+    finally:
+        if prev is None:
+            os.environ.pop("BRAVE_API_KEY", None)
+        else:
+            os.environ["BRAVE_API_KEY"] = prev
+
+
+def _web_mwmbl(**kw):
     from evidence_search.engines import web
     return web.search("anything", provider="mwmbl", **kw)
 
@@ -247,6 +262,7 @@ def _patch_fetch(monkeypatch, fn):
 #: (label, callable). Every public entry point that can return an Outcome.
 ENTRY_POINTS = [
     ("web.search", _web),
+    ("web.mwmbl", _web_mwmbl),
     ("searxng.search", _searxng),
     ("news_rss.search", _news_rss),
     ("crossref.search", _crossref_search),
@@ -448,7 +464,8 @@ def test_wellformed_non_answer_is_never_an_absence(label, call, body, monkeypatc
 def test_every_absence_states_its_scope(label, call, monkeypatch):
     """Where a source CAN certify an absence, the claim is never a bare 'Not found'."""
     empties = {
-        "web.search": '[]',
+        "web.search": '{"type": "search", "query": {"original": "anything"}, "web": {"results": []}}',
+        "web.mwmbl": '[]',
         "searxng.search": '{"results": [], "unresponsive_engines": []}',
         "news_rss.search": "<rss><channel><title>x</title></channel></rss>",
         "crossref.search": '{"message": {"total-results": 0, "items": []}}',
@@ -522,6 +539,10 @@ def test_every_absence_states_its_scope(label, call, monkeypatch):
 
     out = call(use_cache=False)
     if label == "crossref.by_doi":
+        return
+    if label == "web.mwmbl":
+        assert not isinstance(out, VerifiedAbsence)
+        assert isinstance(out, RateLimited)
         return
     assert isinstance(out, VerifiedAbsence), (
         f"{label} did not recognise its own zero-results shape: "

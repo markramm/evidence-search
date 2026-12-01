@@ -19,7 +19,14 @@ import re
 import sqlite3
 import zipfile
 
-from ..core.bulk import bulk_root, check_bulk_cache, finalize_bulk_query, open_index_db
+from ..core.bulk import (
+    bulk_freshness_caveat,
+    bulk_root,
+    check_bulk_cache,
+    finalize_bulk_query,
+    mark_bulk_indexed,
+    open_index_db,
+)
 from ..core.http import fetch
 from ..core.limits import Limiter
 from ..core.registry import spec_bounds
@@ -207,6 +214,7 @@ def index_icij_data(conn: sqlite3.Connection, nodes: list[dict], rels: list[dict
             "INSERT INTO icij_relationships (start_id, rel_type, end_id) VALUES (?, ?, ?)",
             [(r["start_id"], r["rel_type"], r["end_id"]) for r in rels],
         )
+    mark_bulk_indexed(conn, SOURCE, len(nodes))
     return len(nodes)
 
 
@@ -300,6 +308,7 @@ def search(query: str, *, node_type: str = "all", jurisdiction: str | None = Non
         ).fetchall()
         tot_row = conn.execute(f"SELECT COUNT(*) FROM icij_nodes WHERE {where_sql}", tuple(params)).fetchone()
         total_matches = int(tot_row[0]) if tot_row else len(matched)
+        freshness_note, _ = bulk_freshness_caveat(conn, [SOURCE])
 
         probe_params = {
             k: v
@@ -359,6 +368,9 @@ def search(query: str, *, node_type: str = "all", jurisdiction: str | None = Non
     finally:
         conn.close()
 
+    caveats = list(STANDING_CAVEATS)
+    if freshness_note:
+        caveats.append(freshness_note)
     return finalize_bulk_query(
         q_clean,
         source=SOURCE,
@@ -368,9 +380,9 @@ def search(query: str, *, node_type: str = "all", jurisdiction: str | None = Non
         probe_params=probe_params,
         corpus=CORPUS,
         not_searched=NOT_SEARCHED,
-        caveats=STANDING_CAVEATS,
+        caveats=caveats,
         store=store,
         use_cache=use_cache,
-        exact_match_supported=True,
+        exact_match_supported=False,
         cache_params=cache_params,
     )

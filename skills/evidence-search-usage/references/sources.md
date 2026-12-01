@@ -77,25 +77,25 @@ statutory 90-day reporting delay on USAspending.
 
 **Pre-award solicitations live on `samgov`, not `usaspending`.** RFPs, RFIs,
 Sources Sought, Special Notices, and Sole-Source J&As appear on SAM.gov before
-any contract is awarded. Use `samgov <query> [--agency 070] [--notice-type r,p,s]`,
+any contract is awarded. Use `samgov <query> [--active-only] [--type p]`,
 `samgov --detail <opp_id>`, and `samgov --attachments <opp_id>` (pass attachment
 download URLs straight into `extract`).
 
 **Lobbying vs. campaign contributions (`lda` and `fec`).**
 - `lda` searches U.S. Senate Lobbying Disclosure Act filings (`LD-1` registrations
   and `LD-2` quarterly activity reports, 1999–present) by `--client`,
-  `--registrant`, `--lobbyist`, `--issue`, `--query`, and `--year`. It does NOT
-  cover LD-203 political-contribution reports, FARA foreign-agent filings, or
-  state lobbying commissions.
-- `fec` traces federal campaign contributions (`--contributor <name> --recipient
-  <candidate-or-committee> --cycles 2006,2008`). If a local FEC bulk SQLite
-  index is built (`fec --index-bulk ...`), it answers offline; otherwise it
-  queries `/v1/schedules/schedule_a/`, checking both individual (`is_individual=true`)
-  and PAC/committee (`is_individual=false`) schedules plus `--employer`. Never
-  use `DEMO_KEY` for multi-query sweeps; set `FEC_API_KEY`.
+  `--registrant`, `--year`, and `--bill` (exact chamber/number normalization). It
+  does NOT cover LD-203 political-contribution reports, FARA foreign-agent filings,
+  or state lobbying commissions.
+- `fec` traces committee-to-committee and committee-to-candidate transfers from
+  FEC bulk downloads (`pas2`, `oth`, `cm`, cached in SQLite under
+  `~/.evidence-search/fec_bulk/`): look up committee IDs with
+  `fec --committee <name> --cycles 2006,2008` and inspect transfers with
+  `fec --from-committee <id> --to-committee <id> --cycles 2006-2008`. Individual
+  (`indiv`) contributions are not indexed here.
 
 **Nonprofit 990s (`nonprofit`) and entity collisions.** `nonprofit <name>`
-queries ProPublica Nonprofit Explorer (`--state`, `--ntee`), and `nonprofit --ein
+queries ProPublica Nonprofit Explorer (`--state`, `--page`), and `nonprofit --ein
 <EIN> [--year YYYY]` pulls filing financials and IRS 990 PDF links. **Watch the
 `entity_caveat` warning:** unrelated nonprofits frequently share a name (e.g.
 `"Donors Trust"` matches two distinct EINs in NE and VA), and ProPublica's
@@ -104,15 +104,15 @@ public Form 990s redact Schedule B donor names and report grants made (Schedule 
 not grants received.
 
 **SEC EDGAR (`sec`).** `sec <query>` runs EFTS full-text search across post-2001
-EDGAR filings (`--forms 10-K,10-Q,8-K`, `--since`, `--until`); quote phrases for
-exact match. `sec --cik <CIK-or-ticker-or-name>` pulls a company's submission
-history and warns if a company name substring matches multiple CIKs. Private
-companies, pre-2001 paper filings, and foreign issuers without U.S. reporting
-obligations are not in EDGAR.
+EDGAR filings (`--forms 10-K,10-Q,8-K`, `--entity <cik-or-name>`, `--from YYYY-MM-DD`,
+`--to YYYY-MM-DD`); quote phrases for exact match. `sec --cik <CIK-or-ticker-or-name>`
+pulls a company's submission history and warns if a company name substring matches
+multiple CIKs. Private companies, pre-2001 paper filings, and foreign issuers
+without U.S. reporting obligations are not in EDGAR.
 
 **Sanctions (`sanctions`).** `sanctions <name> [--list ofac|eu|all] [--exact]`
 downloads and indexes the U.S. Treasury OFAC SDN list and the EU Financial
-Sanctions Consolidated list into a local SQLite database (`~/.evidence-search/bulk/sanctions/`),
+Sanctions Consolidated list into a local SQLite database (`~/.evidence-search/sanctions_bulk/`),
 grouping EU rows by `Entity_LogicalId`. Every result is labelled either
 `exact_match` (normalized name/alias match) or `possible_match` (token-sort
 Jaro-Winkler >= 0.85, which carries a verify-against-DOB/passport warning).
