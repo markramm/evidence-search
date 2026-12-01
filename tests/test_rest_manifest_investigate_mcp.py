@@ -496,6 +496,7 @@ def test_skill_md_command_examples_parse_cleanly(monkeypatch):
 def test_no_python310_incompatible_fstring_backslashes():
     """Guard against PEP 701 f-string backslashes that fail syntax on Python 3.10."""
     import ast
+    import sys
 
     root = pathlib.Path(__file__).resolve().parent.parent
     bad: list[str] = []
@@ -503,6 +504,8 @@ def test_no_python310_incompatible_fstring_backslashes():
         for py in sorted((root / base_dir).rglob("*.py")):
             src = py.read_text(encoding="utf-8")
             tree = ast.parse(src, filename=str(py))
+            if sys.version_info < (3, 12):
+                continue
             for node in ast.walk(tree):
                 if isinstance(node, ast.JoinedStr):
                     for val in node.values:

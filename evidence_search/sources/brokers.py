@@ -110,35 +110,40 @@ def parse_brokers_payload(raw: str | bytes, default_state: str = "CA") -> list[d
                 })
         return out
 
-    reader = csv.DictReader(io.StringIO(text))
-    headers = {re.sub(r"[^a-z0-9]+", "_", h.strip().lower()).strip("_"): h for h in (reader.fieldnames or []) if h}
-    name_col = next((headers[k] for k in ("broker_name", "business_name", "name", "organization_name", "legal_name") if k in headers), None)
-    if not name_col:
-        raise ValueError(f"Unrecognized data-broker CSV headers: {reader.fieldnames}")
-    dba_col = next((headers[k] for k in ("dba", "dba_names", "doing_business_as", "trade_name") if k in headers), None)
-    reg_col = next((headers[k] for k in ("registration_number", "reg_number", "id", "filing_number") if k in headers), None)
-    dt_col = next((headers[k] for k in ("registration_date", "reg_date", "effective_date", "date_registered") if k in headers), None)
-    web_col = next((headers[k] for k in ("website", "url", "domain", "website_url") if k in headers), None)
-    st_col = next((headers[k] for k in ("state", "registry_state") if k in headers), None)
-    addr_col = next((headers[k] for k in ("address", "mailing_address", "primary_address") if k in headers), None)
+    if "\x00" in text:
+        raise ValueError("data-brokers CSV payload contains NUL bytes")
+    try:
+        reader = csv.DictReader(io.StringIO(text))
+        headers = {re.sub(r"[^a-z0-9]+", "_", h.strip().lower()).strip("_"): h for h in (reader.fieldnames or []) if h}
+        name_col = next((headers[k] for k in ("broker_name", "business_name", "name", "organization_name", "legal_name") if k in headers), None)
+        if not name_col:
+            raise ValueError(f"Unrecognized data-broker CSV headers: {reader.fieldnames}")
+        dba_col = next((headers[k] for k in ("dba", "dba_names", "doing_business_as", "trade_name") if k in headers), None)
+        reg_col = next((headers[k] for k in ("registration_number", "reg_number", "id", "filing_number") if k in headers), None)
+        dt_col = next((headers[k] for k in ("registration_date", "reg_date", "effective_date", "date_registered") if k in headers), None)
+        web_col = next((headers[k] for k in ("website", "url", "domain", "website_url") if k in headers), None)
+        st_col = next((headers[k] for k in ("state", "registry_state") if k in headers), None)
+        addr_col = next((headers[k] for k in ("address", "mailing_address", "primary_address") if k in headers), None)
 
-    out = []
-    for row in reader:
-        nm = str(row.get(name_col) or "").strip()
-        if not nm:
-            continue
-        dba = str(row.get(dba_col) or "").strip() if dba_col else ""
-        out.append({
-            "state": str(row.get(st_col) or default_state).upper()[:2] if st_col else default_state,
-            "broker_name": nm,
-            "name_norm": normalize_broker_name(nm),
-            "dba_names": dba,
-            "dba_norm": normalize_broker_name(dba),
-            "reg_number": str(row.get(reg_col) or "").strip() if reg_col else "",
-            "reg_date": str(row.get(dt_col) or "").strip() if dt_col else "",
-            "website": str(row.get(web_col) or "").strip() if web_col else "",
-            "address": str(row.get(addr_col) or "").strip() if addr_col else "",
-        })
+        out = []
+        for row in reader:
+            nm = str(row.get(name_col) or "").strip()
+            if not nm:
+                continue
+            dba = str(row.get(dba_col) or "").strip() if dba_col else ""
+            out.append({
+                "state": str(row.get(st_col) or default_state).upper()[:2] if st_col else default_state,
+                "broker_name": nm,
+                "name_norm": normalize_broker_name(nm),
+                "dba_names": dba,
+                "dba_norm": normalize_broker_name(dba),
+                "reg_number": str(row.get(reg_col) or "").strip() if reg_col else "",
+                "reg_date": str(row.get(dt_col) or "").strip() if dt_col else "",
+                "website": str(row.get(web_col) or "").strip() if web_col else "",
+                "address": str(row.get(addr_col) or "").strip() if addr_col else "",
+            })
+    except csv.Error as e:
+        raise ValueError(f"invalid data-brokers CSV payload: {e}") from e
     return out
 
 

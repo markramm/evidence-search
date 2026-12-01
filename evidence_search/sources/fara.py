@@ -149,20 +149,25 @@ def parse_fara_payload(raw: str | bytes) -> list[dict]:
         return rows
 
     # 2. CSV format: verify header row has FARA columns
-    reader = csv.DictReader(io.StringIO(text))
-    if not reader.fieldnames:
-        raise ValueError("FARA CSV has no header row")
-    norm_headers = {_norm_key(h) for h in reader.fieldnames if h}
-    required_any = {"registration_number", "reg_number", "foreign_principal", "registrant_name"}
-    if not (norm_headers & required_any):
-        raise ValueError(f"Unrecognized FARA CSV headers: {reader.fieldnames[:5]}")
+    if "\x00" in text:
+        raise ValueError("FARA CSV payload contains NUL bytes")
+    try:
+        reader = csv.DictReader(io.StringIO(text))
+        if not reader.fieldnames:
+            raise ValueError("FARA CSV has no header row")
+        norm_headers = {_norm_key(h) for h in reader.fieldnames if h}
+        required_any = {"registration_number", "reg_number", "foreign_principal", "registrant_name"}
+        if not (norm_headers & required_any):
+            raise ValueError(f"Unrecognized FARA CSV headers: {reader.fieldnames[:5]}")
 
-    rows = []
-    for raw_row in reader:
-        nk = {_norm_key(k): str(v or "").strip() for k, v in raw_row.items() if k}
-        normed = _normalize_fara_row(nk)
-        if normed["reg_number"] or normed["principal_name"] or normed["registrant_name"]:
-            rows.append(normed)
+        rows = []
+        for raw_row in reader:
+            nk = {_norm_key(k): str(v or "").strip() for k, v in raw_row.items() if k}
+            normed = _normalize_fara_row(nk)
+            if normed["reg_number"] or normed["principal_name"] or normed["registrant_name"]:
+                rows.append(normed)
+    except csv.Error as e:
+        raise ValueError(f"invalid FARA CSV payload: {e}") from e
     if not rows:
         return RecognizedEmpty("FARA CSV header with 0 rows")
     return rows

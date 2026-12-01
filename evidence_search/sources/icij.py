@@ -98,31 +98,36 @@ def parse_icij_payload(raw: str | bytes) -> tuple[list[dict], list[dict]]:
                 raise ValueError("ICIJ zip archive contained no CSV files")
             for cname in csv_names:
                 text = zf.read(cname).decode("utf-8-sig", errors="replace")
-                reader = csv.DictReader(io.StringIO(text))
-                fields = set(reader.fieldnames or [])
-                if "node_id" in fields and "name" in fields:
-                    for row in reader:
-                        nid = str(row.get("node_id") or "").strip()
-                        nm = str(row.get("name") or "").strip()
-                        if nid and nm:
-                            nodes.append({
-                                "node_id": nid,
-                                "node_type": _infer_node_type(cname, row),
-                                "name": nm,
-                                "name_norm": _norm_name(nm),
-                                "jurisdiction": str(row.get("jurisdiction_description") or row.get("jurisdiction") or ""),
-                                "country_codes": str(row.get("country_codes") or row.get("countries") or ""),
-                                "source_dataset": str(row.get("sourceID") or ""),
-                                "incorporation_date": str(row.get("incorporation_date") or ""),
-                                "status": str(row.get("status") or ""),
-                            })
-                elif {"node_id_start", "node_id_end"} <= fields or {"START_ID", "END_ID"} <= fields:
-                    for row in reader:
-                        s_id = str(row.get("node_id_start") or row.get("START_ID") or "").strip()
-                        e_id = str(row.get("node_id_end") or row.get("END_ID") or "").strip()
-                        r_tp = str(row.get("rel_type") or row.get("TYPE") or "related_to").strip()
-                        if s_id and e_id:
-                            rels.append({"start_id": s_id, "rel_type": r_tp, "end_id": e_id})
+                if "\x00" in text:
+                    raise ValueError(f"ICIJ CSV entry {cname!r} contains NUL bytes")
+                try:
+                    reader = csv.DictReader(io.StringIO(text))
+                    fields = set(reader.fieldnames or [])
+                    if "node_id" in fields and "name" in fields:
+                        for row in reader:
+                            nid = str(row.get("node_id") or "").strip()
+                            nm = str(row.get("name") or "").strip()
+                            if nid and nm:
+                                nodes.append({
+                                    "node_id": nid,
+                                    "node_type": _infer_node_type(cname, row),
+                                    "name": nm,
+                                    "name_norm": _norm_name(nm),
+                                    "jurisdiction": str(row.get("jurisdiction_description") or row.get("jurisdiction") or ""),
+                                    "country_codes": str(row.get("country_codes") or row.get("countries") or ""),
+                                    "source_dataset": str(row.get("sourceID") or ""),
+                                    "incorporation_date": str(row.get("incorporation_date") or ""),
+                                    "status": str(row.get("status") or ""),
+                                })
+                    elif {"node_id_start", "node_id_end"} <= fields or {"START_ID", "END_ID"} <= fields:
+                        for row in reader:
+                            s_id = str(row.get("node_id_start") or row.get("START_ID") or "").strip()
+                            e_id = str(row.get("node_id_end") or row.get("END_ID") or "").strip()
+                            r_tp = str(row.get("rel_type") or row.get("TYPE") or "related_to").strip()
+                            if s_id and e_id:
+                                rels.append({"start_id": s_id, "rel_type": r_tp, "end_id": e_id})
+                except csv.Error as e:
+                    raise ValueError(f"invalid ICIJ CSV payload: {e}") from e
         if not nodes and not rels:
             raise ValueError("ICIJ zip contained no recognizable node or relationship headers")
         return nodes, rels
@@ -168,25 +173,30 @@ def parse_icij_payload(raw: str | bytes) -> tuple[list[dict], list[dict]]:
                 })
         return nodes, rels
 
-    reader = csv.DictReader(io.StringIO(text))
-    fields = set(reader.fieldnames or [])
-    if not ({"node_id", "name"} <= fields):
-        raise ValueError(f"Unrecognized ICIJ CSV headers: {reader.fieldnames}")
-    for row in reader:
-        nid = str(row.get("node_id") or "").strip()
-        nm = str(row.get("name") or "").strip()
-        if nid and nm:
-            nodes.append({
-                "node_id": nid,
-                "node_type": _infer_node_type("", row),
-                "name": nm,
-                "name_norm": _norm_name(nm),
-                "jurisdiction": str(row.get("jurisdiction_description") or row.get("jurisdiction") or ""),
-                "country_codes": str(row.get("country_codes") or row.get("countries") or ""),
-                "source_dataset": str(row.get("sourceID") or ""),
-                "incorporation_date": str(row.get("incorporation_date") or ""),
-                "status": str(row.get("status") or ""),
-            })
+    if "\x00" in text:
+        raise ValueError("ICIJ CSV payload contains NUL bytes")
+    try:
+        reader = csv.DictReader(io.StringIO(text))
+        fields = set(reader.fieldnames or [])
+        if not ({"node_id", "name"} <= fields):
+            raise ValueError(f"Unrecognized ICIJ CSV headers: {reader.fieldnames}")
+        for row in reader:
+            nid = str(row.get("node_id") or "").strip()
+            nm = str(row.get("name") or "").strip()
+            if nid and nm:
+                nodes.append({
+                    "node_id": nid,
+                    "node_type": _infer_node_type("", row),
+                    "name": nm,
+                    "name_norm": _norm_name(nm),
+                    "jurisdiction": str(row.get("jurisdiction_description") or row.get("jurisdiction") or ""),
+                    "country_codes": str(row.get("country_codes") or row.get("countries") or ""),
+                    "source_dataset": str(row.get("sourceID") or ""),
+                    "incorporation_date": str(row.get("incorporation_date") or ""),
+                    "status": str(row.get("status") or ""),
+                })
+    except csv.Error as e:
+        raise ValueError(f"invalid ICIJ CSV payload: {e}") from e
     return nodes, rels
 
 
