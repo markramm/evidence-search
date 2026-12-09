@@ -1,5 +1,7 @@
 # evidence-search
 
+> **Superseded by [Proviso](https://github.com/pyrite-wiki/proviso).** Proviso is the newer version of this tool: the same typed outcomes, plus a sixth (`Held`), source hashes on every hit and the stated proviso behind every negative. New work happens there; this repository is kept for reference and will be archived.
+
 Federated research client for the cascade investigation pipeline.
 
 Not a search-engine wrapper. The thing this does that nothing else in the
